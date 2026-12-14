@@ -924,8 +924,11 @@ router.get("/repasses/manual", requireAdmin, async (_req, res) => {
     for (const p of pros.rows as any[]) byPro.set(Number(p.id), { ...p, total_cents: 0, itens: [] });
     for (const i of itens.rows as any[]) {
       if (i.repasse_id !== null) continue;
-      const pro = byPro.get(Number(i.profissional_id));
-      if (!pro) continue;
+      let pro = byPro.get(Number(i.profissional_id));
+      if (!pro) {
+        pro = { id: Number(i.profissional_id), nome: `Profissional #${i.profissional_id} (excluído)`, total_cents: 0, itens: [] };
+        byPro.set(pro.id, pro);
+      }
       pro.total_cents += Number(i.profissional_cents);
       pro.itens.push(i);
     }
@@ -951,7 +954,7 @@ router.post("/repasses/manual/:profissionalId/pagar", requireAdmin, async (req, 
         WHERE i.repasse_id IS NULL AND i.profissional_id = ${profissionalId}
           AND i.id IN (${sql.join(ids.map((id: number) => sql`${id}`), sql`, `)})`);
       const rows = pendentes.rows as any[];
-      if (!rows.length) return null;
+      if (!rows.length || rows.length !== new Set(ids).size) return null;
       const total = rows.reduce((sum, r) => sum + Number(r.profissional_cents), 0);
       const inserted = await tx.execute(sql`INSERT INTO repasses_manuais (profissional_id, valor_cents, quantidade, observacao)
         VALUES (${profissionalId}, ${total}, ${rows.length}, ${observacao}) RETURNING *`);
@@ -959,6 +962,7 @@ router.post("/repasses/manual/:profissionalId/pagar", requireAdmin, async (req, 
       await tx.execute(sql`UPDATE payment_transactions SET metadata = COALESCE(metadata, '{}'::jsonb)
         || jsonb_build_object('repasseManualId', ${String(repasse.id)}::text, 'repasseManualEm', NOW()::text)
         WHERE id IN (${sql.join(rows.map(r => sql`${Number(r.id)}`), sql`, `)})`);
+      await tx.execute(sql`UPDATE motoristas_app SET saldo = COALESCE(saldo, 0) - ${total / 100} WHERE id = ${profissionalId}`);
       return repasse;
     });
     if (!result) return res.status(409).json({ error: "nothing_to_pay" });
