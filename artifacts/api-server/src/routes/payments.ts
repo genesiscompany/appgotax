@@ -122,14 +122,19 @@ async function reconcilePendingWalletTopups(customerId: number) {
       if (String(payment.external_reference || "") !== row.external_reference || String(payment.currency_id) !== "BRL" ||
         amountCents !== Number(row.gross_amount_cents)) continue;
       const status = String(payment.status);
-      if (status === "approved") {
-        await creditWallet({ customerId, amountCents, transactionId: Number(row.id),
-          idempotencyKey: `mp-topup:${row.id}`, description: "Recarga Pix Mercado Pago" });
-      }
-      if (["approved", "rejected", "cancelled", "refunded"].includes(status)) {
-        await db.execute(sql`UPDATE payment_transactions SET status = ${status}, updated_at = NOW()
-          WHERE id = ${row.id} AND status IN ('pending', 'processing')`);
-      }
+      if (!["approved", "rejected", "cancelled", "refunded"].includes(status)) continue;
+      // The row lock keeps the webhook from changing the status meanwhile; if the
+      // credit fails, the rollback leaves the top-up pending for the next check.
+      await db.transaction(async tx => {
+        const locked = await tx.execute(sql`SELECT id FROM payment_transactions
+          WHERE id = ${row.id} AND status IN ('pending', 'processing') FOR UPDATE`);
+        if (!locked.rows.length) return;
+        if (status === "approved") {
+          await creditWallet({ customerId, amountCents, transactionId: Number(row.id),
+            idempotencyKey: `mp-topup:${row.id}`, description: "Recarga Pix Mercado Pago", tx });
+        }
+        await tx.execute(sql`UPDATE payment_transactions SET status = ${status}, updated_at = NOW() WHERE id = ${row.id}`);
+      });
     } catch (error) {
       console.error("[wallet_topup] reconcile failed", { transactionId: row.id, failure: mercadoPagoFailure(error) });
     }
